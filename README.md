@@ -283,3 +283,12 @@ La configuración se hizo con Claude Code. Las instrucciones que usa están vers
 - [CLAUDE.md](CLAUDE.md): contexto del repositorio y reglas de trabajo.
 - [.claude/skills/continuous-integration/SKILL.md](.claude/skills/continuous-integration/SKILL.md): contrato de Husky, lint-staged, GitHub Actions y SonarCloud.
 - [.claude/agents/ci-verifier.md](.claude/agents/ci-verifier.md): agente que revisa una ejecución del pipeline o un cambio a la configuración de CI.
+
+## 5. Continuous Delivery
+
+El pipeline está en [.github/workflows/cd.yml](.github/workflows/cd.yml) y corre cuando el CI termina bien sobre `main` (o a mano desde Actions):
+
+1. Construye las imágenes de la API y el worker y las publica en GHCR (`ghcr.io/nur-tricenter/ms3-contracting-api` y `-worker`, con el tag `sha-<commit>`).
+2. Copia los archivos de [deploy/](deploy/) a la VM y llama por SSH a `deploy.sh`, que baja las imágenes, relanza el stack con Docker Compose, verifica `/health` y vuelve a la versión anterior si falla.
+
+Preparación de la VM, secretos y guion del video: [docs/CONTINUOUS_DELIVERY.md](docs/CONTINUOUS_DELIVERY.md).
