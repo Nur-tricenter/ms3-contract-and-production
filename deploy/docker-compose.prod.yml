@@ -1,0 +1,85 @@
+# MS3 en la máquina de despliegue (continuous delivery).
+# Las imágenes de la API y el worker las construye GitHub Actions y las publica en GHCR;
+# deploy.sh fija MS3_TAG con la versión a levantar. Postgres y RabbitMQ no se exponen
+# fuera de la máquina: solo la API escucha en el puerto 8080.
+
+name: ms3
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: nur_tricenter_contracting
+      POSTGRES_USER: ms3
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en /opt/ms3/.env}
+    volumes:
+      - ms3-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ms3 -d nur_tricenter_contracting"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    user: "0:0"
+    command: ["bash", "-c", "chmod 0400 /var/lib/rabbitmq/.erlang.cookie 2>/dev/null || true; exec /opt/rabbitmq/sbin/rabbitmq-server"]
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    ports:
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - ./topology/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+      - ./topology/rabbitmq-definitions.json:/etc/rabbitmq/definitions.json:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_running"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+      start_period: 15s
+    restart: unless-stopped
+
+  api:
+    image: ${MS3_API_IMAGE:-ghcr.io/nur-tricenter/ms3-contracting-api}:${MS3_TAG:?Falta MS3_TAG}
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=nur_tricenter_contracting;Username=ms3;Password=${POSTGRES_PASSWORD}"
+      Migrations__ApplyOnStartup: "true"
+      Seed__Enabled: "true"
+      Swagger__Enabled: "true"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c '</dev/tcp/127.0.0.1/8080' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+  worker:
+    image: ${MS3_WORKER_IMAGE:-ghcr.io/nur-tricenter/ms3-contracting-worker}:${MS3_TAG:?Falta MS3_TAG}
+    environment:
+      DOTNET_ENVIRONMENT: Production
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=nur_tricenter_contracting;Username=ms3;Password=${POSTGRES_PASSWORD}"
+      Logging__LogLevel__Microsoft.EntityFrameworkCore.Database.Command: "Warning"
+      RabbitMqSettings__Host: "rabbitmq"
+      RabbitMqSettings__UserName: "guest"
+      RabbitMqSettings__Password: "guest"
+      RabbitMqSettings__VirtualHost: "/"
+      RabbitMqSettings__MaxRetryAttempts: "3"
+      RabbitMqSettings__RetryBaseDelayMilliseconds: "500"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  ms3-postgres-data:

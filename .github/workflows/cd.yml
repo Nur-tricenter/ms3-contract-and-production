@@ -1,0 +1,174 @@
+# Continuous Delivery — MS3 Contracting & Production
+#
+# Se dispara cuando el workflow CI termina bien sobre main (o a mano desde la pestaña Actions).
+# Job 1 (build-and-push): construye las imágenes de la API y el worker y las publica en GHCR.
+# Job 2 (deploy):         copia los archivos de despliegue a la VM y llama por SSH a deploy.sh,
+#                         que baja las imágenes nuevas, relanza el stack y verifica /health.
+#
+# Secretos del repositorio: SSH_HOST, SSH_USER, SSH_PRIVATE_KEY y, opcionales, SSH_PORT y SSH_KNOWN_HOSTS.
+name: CD
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_API: ghcr.io/nur-tricenter/ms3-contracting-api
+  IMAGE_WORKER: ghcr.io/nur-tricenter/ms3-contracting-worker
+  APP_DIR: /opt/ms3
+
+jobs:
+  build-and-push:
+    name: Build y publicación de imágenes
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      sha: ${{ steps.version.outputs.sha }}
+
+    steps:
+      - name: Checkout del commit que pasó el CI
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Versión de la imagen
+        id: version
+        run: |
+          sha="$(git rev-parse HEAD)"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${sha::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Login en GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Preparar buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build y push de la API
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_API }}:${{ steps.version.outputs.tag }}
+            ${{ env.IMAGE_API }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.version.outputs.sha }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Build y push del worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Nurtricenter.MS3.WorkerService/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_WORKER }}:${{ steps.version.outputs.tag }}
+            ${{ env.IMAGE_WORKER }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.version.outputs.sha }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+  deploy:
+    name: Despliegue en la VM por SSH
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: production
+      url: ${{ steps.check.outputs.url }}
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+      TAG: ${{ needs.build-and-push.outputs.tag }}
+
+    steps:
+      - name: Checkout de los archivos de despliegue
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-and-push.outputs.sha }}
+          sparse-checkout: |
+            deploy
+            topology
+
+      - name: Configurar la clave SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          for name in SSH_HOST SSH_USER SSH_PRIVATE_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Falta el secreto $name (Settings > Secrets and variables > Actions)."
+              exit 1
+            fi
+          done
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/known_hosts
+          fi
+          {
+            echo "Host vm"
+            echo "  HostName $SSH_HOST"
+            echo "  User $SSH_USER"
+            echo "  Port $SSH_PORT"
+            echo "  IdentityFile ~/.ssh/id_deploy"
+            echo "  IdentitiesOnly yes"
+          } > ~/.ssh/config
+
+      - name: Copiar compose, script y topología a la VM
+        run: |
+          scp deploy/docker-compose.prod.yml deploy/deploy.sh vm:"$APP_DIR"/
+          scp topology/rabbitmq.conf topology/rabbitmq-definitions.json vm:"$APP_DIR"/topology/
+          ssh vm "chmod +x $APP_DIR/deploy.sh"
+
+      - name: Ejecutar deploy.sh en la VM
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | ssh vm "REGISTRY_USER=${{ github.actor }} $APP_DIR/deploy.sh $TAG"
+
+      - name: Verificar MS3 desde fuera de la VM
+        id: check
+        run: |
+          url="http://$SSH_HOST:8080"
+          for i in $(seq 1 10); do
+            if curl -fsS "$url/health"; then
+              echo
+              echo "url=$url/swagger" >> "$GITHUB_OUTPUT"
+              echo "### MS3 $TAG desplegado en $url" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::$url/health no responde desde fuera. Revisa que el puerto 8080 esté abierto en el firewall del proveedor."
+          exit 1
