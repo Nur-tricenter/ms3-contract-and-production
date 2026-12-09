@@ -1,15 +1,15 @@
 # Continuous Integration — MS3 Contracting & Production
 #
-# Se dispara en cada push (cualquier rama) y en cada pull request hacia main.
+# Se dispara al abrir o actualizar un pull request hacia main o develop, y al pedir un review.
+# El push directo no lo dispara: main y develop están protegidas y todo entra por PR.
 # Job 1 (build-and-test): restore -> lint (dotnet format) -> build -> pruebas.
 # Job 2 (sonarcloud):    análisis estático + cobertura en SonarCloud.
 name: CI
 
 on:
-  push:
-    branches: ["**"]
   pull_request:
-    branches: [main]
+    branches: [main, develop]
+    types: [opened, synchronize, reopened, ready_for_review, review_requested]
   workflow_dispatch:
 
 concurrency:

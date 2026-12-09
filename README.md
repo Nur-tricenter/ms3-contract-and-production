@@ -243,16 +243,17 @@ ms3-contract-and-production/
 
 Hooks:
 
-- **pre-commit**: lint-staged toma solo los `.cs` en stage y corre `dotnet format whitespace --verify-no-changes` sobre ellos (`lint-staged.config.js`). Si un archivo tiene espacios, el commit se rechaza; se corrige con `pnpm lint:fix` (o `dotnet format whitespace Nurtricenter.MS3.sln`).
-- **pre-push**: `dotnet build` de la solución y las pruebas unitarias (`Nurtricenter.MS3.Tests`). Las de integración y Pact quedan fuera para que el push no tarde.
+- **pre-commit**, en dos pasos:
+  1. lint-staged toma solo los `.cs` en stage y corre `dotnet format whitespace --verify-no-changes` sobre ellos (`lint-staged.config.js`). Si un archivo tiene espacios, el commit se rechaza; se corrige con `pnpm lint:fix` (o `dotnet format whitespace Nurtricenter.MS3.sln`).
+  2. Las pruebas unitarias (`Nurtricenter.MS3.Tests`). Si alguna falla, el commit se rechaza. Las de integración y Pact quedan para el CI.
 
-Para saltarlos en un caso puntual: `HUSKY=0 git push` (o `git commit --no-verify`).
+Para saltarlo en un caso puntual: `git commit --no-verify`.
 
 La conversión de espacios a tabs está en un solo commit, registrado en `.git-blame-ignore-revs`. Para que `git blame` lo ignore: `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
 
 ## 4. Continuous Integration
 
-El pipeline está en [.github/workflows/ci.yml](.github/workflows/ci.yml) y corre en cada push (cualquier rama) y en cada pull request hacia `main`.
+El pipeline está en [.github/workflows/ci.yml](.github/workflows/ci.yml) y corre cuando se abre o actualiza un pull request hacia `main` o `develop`, o cuando se pide un review. El push directo no lo dispara: esas ramas están protegidas y todo entra por PR.
 
 | Job | Pasos |
 |---|---|
@@ -284,11 +285,13 @@ La configuración se hizo con Claude Code. Las instrucciones que usa están vers
 - [.claude/skills/continuous-integration/SKILL.md](.claude/skills/continuous-integration/SKILL.md): contrato de Husky, lint-staged, GitHub Actions y SonarCloud.
 - [.claude/agents/ci-verifier.md](.claude/agents/ci-verifier.md): agente que revisa una ejecución del pipeline o un cambio a la configuración de CI.
 
-## 5. Continuous Delivery
+## 5. Release (Continuous Delivery)
 
-El pipeline está en [.github/workflows/cd.yml](.github/workflows/cd.yml) y corre cuando el CI termina bien sobre `main` (o a mano desde Actions):
+El pipeline está en [.github/workflows/cd.yml](.github/workflows/cd.yml) y corre en cada push a `main` (o a mano desde Actions). Tiene dos jobs:
 
-1. Construye las imágenes de la API y el worker y las publica en GHCR (`ghcr.io/nur-tricenter/ms3-contracting-api` y `-worker`, con el tag `sha-<commit>`).
-2. Copia los archivos de [deploy/](deploy/) a la VM y llama por SSH a `deploy.sh`, que baja las imágenes, relanza el stack con Docker Compose, verifica `/health` y vuelve a la versión anterior si falla.
+1. **build**: compila la solución, corre todas las pruebas y publica las imágenes de la API y el worker en GHCR (`ghcr.io/nur-tricenter/ms3-contracting-api` y `-worker`, con el tag `sha-<commit>`).
+2. **release**: copia los archivos de [deploy/](deploy/) a la VM y llama por SSH a `deploy.sh`, que baja las imágenes, relanza el stack con Docker Compose, verifica `/health` y vuelve a la versión anterior si falla. Al final deja en el resumen del run el estado de los contenedores, su consumo y los últimos logs.
 
-Preparación de la VM, secretos y guion del video: [docs/CONTINUOUS_DELIVERY.md](docs/CONTINUOUS_DELIVERY.md).
+El servidor de producción se monitorea con Dozzle (`http://<IP>:9999`): logs en vivo, CPU y memoria de cada contenedor.
+
+Preparación de la VM, secretos, protección de ramas y guion del video: [docs/CONTINUOUS_DELIVERY.md](docs/CONTINUOUS_DELIVERY.md).
