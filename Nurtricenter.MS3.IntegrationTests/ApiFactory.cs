@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.DependencyInjection;
 using Nurtricenter.MS3.Infrastructure.Data;
 
@@ -26,7 +27,9 @@ public sealed class ApiFactory : WebApplicationFactory<Program>
 		{
 			RemoveDbContextRegistrations(services);
 
-			services.AddDbContext<ApplicationDbContext>(options => options.UseSqlite(_connection));
+			services.AddDbContext<ApplicationDbContext>(options => options
+				.UseSqlite(_connection)
+				.ReplaceService<IModelCustomizer, SqliteModelCustomizer>());
 		});
 	}
 
