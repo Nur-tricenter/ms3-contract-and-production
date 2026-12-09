@@ -8,3 +8,7 @@ Dockerfile
 docker-compose*.yml
 .env
 **/appsettings.Development.json
+node_modules/
+coverage-report/
+**/TestResults/
+deploy/

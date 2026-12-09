@@ -11,7 +11,7 @@ Este ciclo ya está construido. No lo rediseñes: ajústalo dentro de estas regl
 
 | Pieza | Ruta | Rol |
 |---|---|---|
-| Husky | `.husky/pre-commit`, `.husky/pre-push` | Hooks de git versionados. `pnpm install` los activa (script `prepare`). |
+| Husky | `.husky/pre-commit` | Hooks de git versionados. `pnpm install` los activa (script `prepare`). |
 | lint-staged | `lint-staged.config.js` | Corre el linter solo sobre los archivos en stage. |
 | Linter / formateador | `dotnet format whitespace` + `.editorconfig` | `.cs` con tabs; YAML, JSON y Markdown con espacios. |
 | Analizador | `SonarAnalyzer.CSharp` en `Directory.Build.props` | Reglas de Sonar en cada build (advertencias). |
@@ -22,9 +22,10 @@ Este ciclo ya está construido. No lo rediseñes: ajústalo dentro de estas regl
 
 ```
 git commit  ->  .husky/pre-commit  ->  lint-staged  ->  dotnet format whitespace --verify-no-changes --include <.cs en stage>
-git push    ->  .husky/pre-push    ->  dotnet build + pruebas unitarias
-GitHub      ->  ci.yml             ->  restore, lint, build, unitarias, integración, Pact consumer, Pact provider
+                                   ->  dotnet test Nurtricenter.MS3.Tests (pruebas unitarias)
+PR / review ->  ci.yml             ->  restore, lint, build, unitarias, integración, Pact consumer, Pact provider
                                    ->  SonarCloud: begin, build, pruebas con cobertura OpenCover, end
+push main   ->  cd.yml             ->  build (build, pruebas, imágenes a GHCR) -> release (SSH a deploy.sh en la VM, monitoreo con Dozzle)
 ```
 
 ## Comandos
@@ -44,7 +45,7 @@ dotnet build Nurtricenter.MS3.sln -c Release --no-restore
 dotnet test Nurtricenter.MS3.sln -c Release --no-build
 
 # Saltar hooks en un caso puntual
-HUSKY=0 git push        # o git commit --no-verify
+git commit --no-verify
 ```
 
 ## Reglas

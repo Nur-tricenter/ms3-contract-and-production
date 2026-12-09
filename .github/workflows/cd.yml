@@ -1,0 +1,212 @@
+# Release — MS3 Contracting & Production
+#
+# Se dispara con cada push a main (al mergear un PR) o a mano desde la pestaña Actions.
+# Job 1 (build):   compila la solución, corre todas las pruebas y publica las imágenes de la API y el
+#                  worker en GHCR. Si una prueba falla, no hay release.
+# Job 2 (release): copia los archivos de despliegue a la VM, llama por SSH a deploy.sh (baja las imágenes
+#                  nuevas, relanza el stack, verifica /health y revierte si falla) y deja en el resumen
+#                  del run el estado de los contenedores y los últimos logs. El monitoreo continuo queda
+#                  en Dozzle, en el puerto 9999 de la VM.
+#
+# Secretos del repositorio: SSH_HOST, SSH_USER, SSH_PRIVATE_KEY y, opcionales, SSH_PORT y SSH_KNOWN_HOSTS.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release-production
+  cancel-in-progress: false
+
+env:
+  DOTNET_VERSION: "8.0.x"
+  SOLUTION: Nurtricenter.MS3.sln
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  REGISTRY: ghcr.io
+  IMAGE_API: ghcr.io/nur-tricenter/ms3-contracting-api
+  IMAGE_WORKER: ghcr.io/nur-tricenter/ms3-contracting-worker
+  APP_DIR: /opt/ms3
+
+jobs:
+  build:
+    name: Compilación, pruebas e imágenes
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Versión de la imagen
+        id: version
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar .NET ${{ env.DOTNET_VERSION }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Cache de paquetes NuGet
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Build.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Compilación
+        run: dotnet build "$SOLUTION" --configuration Release
+
+      - name: Pruebas (unitarias, integración y contrato)
+        run: dotnet test "$SOLUTION" --configuration Release --no-build
+
+      - name: Login en GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Preparar buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Imagen de la API
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_API }}:${{ steps.version.outputs.tag }}
+            ${{ env.IMAGE_API }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=api
+          cache-to: type=gha,mode=max,scope=api
+
+      - name: Imagen del worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Nurtricenter.MS3.WorkerService/Dockerfile
+          push: true
+          tags: |
+            ${{ env.IMAGE_WORKER }}:${{ steps.version.outputs.tag }}
+            ${{ env.IMAGE_WORKER }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker
+
+  release:
+    name: Release en la VM por SSH
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: production
+      url: ${{ steps.check.outputs.url }}
+    env:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+      TAG: ${{ needs.build.outputs.tag }}
+
+    steps:
+      - name: Checkout de los archivos de despliegue
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            deploy
+            topology
+
+      - name: Configurar la clave SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          for name in SSH_HOST SSH_USER SSH_PRIVATE_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Falta el secreto $name (Settings > Secrets and variables > Actions)."
+              exit 1
+            fi
+          done
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" > ~/.ssh/known_hosts
+          fi
+          {
+            echo "Host vm"
+            echo "  HostName $SSH_HOST"
+            echo "  User $SSH_USER"
+            echo "  Port $SSH_PORT"
+            echo "  IdentityFile ~/.ssh/id_deploy"
+            echo "  IdentitiesOnly yes"
+          } > ~/.ssh/config
+
+      - name: Copiar compose, script y topología a la VM
+        run: |
+          scp deploy/docker-compose.prod.yml deploy/deploy.sh vm:"$APP_DIR"/
+          scp topology/rabbitmq.conf topology/rabbitmq-definitions.json vm:"$APP_DIR"/topology/
+          ssh vm "chmod +x $APP_DIR/deploy.sh"
+
+      - name: Ejecutar deploy.sh en la VM
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$REGISTRY_TOKEN" | ssh vm "REGISTRY_USER=${{ github.actor }} $APP_DIR/deploy.sh $TAG"
+
+      - name: Verificar MS3 desde fuera de la VM
+        id: check
+        run: |
+          url="http://$SSH_HOST:8080"
+          for i in $(seq 1 10); do
+            if curl -fsS "$url/health"; then
+              echo
+              echo "url=$url/swagger" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error::$url/health no responde desde fuera. Revisa que el puerto 8080 esté abierto en el firewall del proveedor."
+          exit 1
+
+      - name: Monitoreo posterior al release
+        if: always() && steps.check.outcome != 'skipped'
+        run: |
+          {
+            echo "## MS3 $TAG en producción"
+            echo
+            echo "- Swagger: http://$SSH_HOST:8080/swagger"
+            echo "- Health: http://$SSH_HOST:8080/health"
+            echo "- Monitoreo de contenedores (Dozzle): http://$SSH_HOST:9999"
+            echo
+            echo "### Contenedores"
+            echo '```'
+            ssh vm "cd $APP_DIR && MS3_TAG=\$(cat .current-tag) docker compose -f docker-compose.prod.yml ps --format 'table {{.Service}}\t{{.Image}}\t{{.Status}}'"
+            echo '```'
+            echo "### Uso de recursos"
+            echo '```'
+            ssh vm "docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'"
+            echo '```'
+            echo "### Últimos logs de la API y el worker"
+            echo '```'
+            ssh vm "cd $APP_DIR && MS3_TAG=\$(cat .current-tag) docker compose -f docker-compose.prod.yml logs --no-color --tail 40 api worker"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -17,8 +17,8 @@ reconoce, léelo con Read en `.claude/skills/continuous-integration/SKILL.md`.
 
 ## Qué revisas
 
-1. **Hooks**: `.husky/pre-commit` llama a lint-staged y `.husky/pre-push` compila
-   y corre las pruebas unitarias. Los dos con finales de línea LF
+1. **Hooks**: `.husky/pre-commit` llama a lint-staged y después
+   corre las pruebas unitarias. Con finales de línea LF
    (`file .husky/*` no debe decir CRLF).
 2. **lint-staged**: el patrón cubre `*.cs`, las rutas se pasan relativas y el
    comando usa `--verify-no-changes` (si no, el hook no rechaza nada).
