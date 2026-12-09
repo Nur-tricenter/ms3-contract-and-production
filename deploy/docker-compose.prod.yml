@@ -1,7 +1,9 @@
 # MS3 en la máquina de despliegue (continuous delivery).
 # Las imágenes de la API y el worker las construye GitHub Actions y las publica en GHCR;
 # deploy.sh fija MS3_TAG con la versión a levantar. Postgres y RabbitMQ no se exponen
-# fuera de la máquina: solo la API escucha en el puerto 8080.
+# fuera de la máquina: solo la API escucha en el puerto 8080. Dozzle (puerto 9999, con usuario y
+# contraseña que crea setup-server.sh en ./dozzle/users.yml) muestra en vivo los logs, la CPU y la
+# memoria de cada contenedor: es el monitoreo del servidor de producción.
 
 name: ms3
 
@@ -79,6 +81,19 @@ services:
         condition: service_healthy
       api:
         condition: service_healthy
+    restart: unless-stopped
+
+  dozzle:
+    image: amir20/dozzle:v11
+    environment:
+      DOZZLE_AUTH_PROVIDER: simple
+      DOZZLE_HOSTNAME: ms3-produccion
+      DOZZLE_NO_ANALYTICS: "true"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./dozzle:/data
+    ports:
+      - "9999:8080"
     restart: unless-stopped
 
 volumes:
