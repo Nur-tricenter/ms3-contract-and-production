@@ -25,7 +25,7 @@ if (swaggerEnabled)
 		{
 			s.Title = "Nurtricenter MS3 - Contracting & Production";
 			s.Version = "v1";
-			s.Description = "Microservice for contract management, billing, and daily production/packaging operations.";
+			s.Description = "Microservice for contract management, billing, and daily production/packaging operations. Despliegue con CI/CD en AWS EC2";
 		};
 	});
 }
